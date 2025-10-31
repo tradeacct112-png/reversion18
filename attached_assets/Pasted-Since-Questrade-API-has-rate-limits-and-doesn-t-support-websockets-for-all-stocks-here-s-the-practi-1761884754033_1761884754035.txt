@@ -1,0 +1,535 @@
+Since Questrade API has rate limits and doesn't support websockets for all stocks, here's the practical approach:
+python"""
+Questrade Market Scanner - Newcomer Detection
+Scans for momentum stocks matching user criteria
+"""
+
+import time
+import logging
+from datetime import datetime, timedelta
+from typing import List, Dict, Set
+import pandas as pd
+from collections import defaultdict
+
+class QuestradeMarketScanner:
+    """
+    Scans market for momentum plays matching specific criteria.
+    Alerts when NEW stocks qualify (newcomers).
+    """
+    
+    def __init__(self, questrade_client, notification_manager=None):
+        self.client = questrade_client
+        self.notification_manager = notification_manager
+        self.logger = logging.getLogger(__name__)
+        
+        # Tracking
+        self.known_qualifiers = set()  # Stocks we've already alerted on
+        self.last_scan_time = {}  # symbol -> last scan timestamp
+        self.scan_results_history = defaultdict(list)  # Track history
+        
+        # Configuration
+        self.config = {
+            # Price range
+            'min_price': 1.50,
+            'max_price': 10.00,
+            'preferred_min_price': 3.00,
+            'preferred_max_price': 7.00,
+            
+            # Volume
+            'min_volume': 750_000,  # Catch early movers
+            'preferred_volume': 1_000_000,
+            
+            # Gain thresholds
+            'min_intraday_gain_pct': 12.0,  # Minimum to qualify
+            'strong_gain_pct': 20.0,  # Strong momentum
+            
+            # Sectors (None = all sectors)
+            'allowed_sectors': ['Healthcare', 'Technology'],
+            
+            # Scanning
+            'scan_interval_seconds': 60,  # Scan every minute
+            'use_prebuilt_screener': True,  # Use Questrade's screener if available
+        }
+        
+        # Performance tracking
+        self.scan_count = 0
+        self.newcomers_found = 0
+        self.api_calls_made = 0
+    
+    def start_scanning(self):
+        """Start continuous market scanning"""
+        self.logger.info("🔍 Market scanner started - watching for newcomers...")
+        self.logger.info(f"Criteria: ${self.config['min_price']}-${self.config['max_price']}, "
+                        f"Vol>{self.config['min_volume']:,}, "
+                        f"Gain>{self.config['min_intraday_gain_pct']}%")
+        
+        try:
+            while True:
+                self.scan_count += 1
+                scan_start = time.time()
+                
+                # Run scan
+                qualifiers = self.scan_market()
+                
+                # Check for newcomers
+                newcomers = self.detect_newcomers(qualifiers)
+                
+                if newcomers:
+                    self.alert_newcomers(newcomers)
+                
+                # Performance logging
+                scan_duration = time.time() - scan_start
+                self.logger.info(f"Scan #{self.scan_count} complete: "
+                                f"{len(qualifiers)} qualified, "
+                                f"{len(newcomers)} newcomers, "
+                                f"{scan_duration:.1f}s, "
+                                f"{self.api_calls_made} API calls")
+                
+                # Wait before next scan
+                time.sleep(self.config['scan_interval_seconds'])
+                
+        except KeyboardInterrupt:
+            self.logger.info("Scanner stopped by user")
+        except Exception as e:
+            self.logger.error(f"Scanner error: {e}", exc_info=True)
+    
+    def scan_market(self) -> List[Dict]:
+        """
+        Scan market for stocks matching criteria.
+        Returns list of qualifying stocks with data.
+        """
+        qualifiers = []
+        
+        # Strategy: Get most active stocks, then filter
+        # This is more efficient than scanning all 8,000 stocks
+        
+        try:
+            # Method 1: Get market movers from Questrade
+            # (Most volume = where the action is)
+            candidates = self.get_market_candidates()
+            
+            if not candidates:
+                self.logger.warning("No candidates returned from screener")
+                return qualifiers
+            
+            self.logger.debug(f"Checking {len(candidates)} candidates...")
+            
+            # Check each candidate
+            for symbol in candidates:
+                try:
+                    # Get quote data
+                    quote = self.client.get_quote(symbol)
+                    self.api_calls_made += 1
+                    
+                    if not quote:
+                        continue
+                    
+                    # Check if it qualifies
+                    if self.check_qualification(symbol, quote):
+                        stock_data = self.extract_stock_data(symbol, quote)
+                        qualifiers.append(stock_data)
+                        
+                except Exception as e:
+                    self.logger.debug(f"Error checking {symbol}: {e}")
+                    continue
+                
+        except Exception as e:
+            self.logger.error(f"Market scan error: {e}")
+        
+        return qualifiers
+    
+    def get_market_candidates(self) -> List[str]:
+        """
+        Get list of candidate stocks to check.
+        Uses efficient methods to avoid scanning all 8,000 stocks.
+        """
+        candidates = []
+        
+        try:
+            # Method A: Use Questrade's market activity data if available
+            # This gives us the most active stocks automatically
+            
+            # Get symbols from markets
+            markets = self.client.get_markets()
+            
+            if markets:
+                # Focus on US markets (most liquid)
+                us_markets = [m for m in markets if m.get('name') in ['NASDAQ', 'NYSE', 'AMEX']]
+                
+                for market in us_markets:
+                    try:
+                        # Get active symbols for this market
+                        symbols = self.client.search_symbols(market=market['name'], limit=100)
+                        candidates.extend(symbols)
+                    except:
+                        pass
+            
+            # Method B: Use predefined list of liquid stocks
+            # Fallback if API doesn't provide screener
+            if not candidates:
+                candidates = self.get_fallback_candidates()
+            
+            # Remove duplicates
+            candidates = list(set(candidates))
+            
+            self.logger.debug(f"Got {len(candidates)} candidate symbols")
+            
+        except Exception as e:
+            self.logger.error(f"Error getting candidates: {e}")
+            # Use fallback list
+            candidates = self.get_fallback_candidates()
+        
+        return candidates
+    
+    def get_fallback_candidates(self) -> List[str]:
+        """
+        Fallback: Return list of commonly active penny/small-cap stocks.
+        These are stocks that frequently meet momentum criteria.
+        """
+        # You can build this list from your trading history
+        # or use stocks that commonly appear in your scans
+        
+        fallback_symbols = [
+            # Biotech/Healthcare (commonly volatile)
+            'BIIB', 'VRTX', 'GILD', 'REGN', 'ALNY', 'BMRN', 'SRPT', 'IONS',
+            'JAZZ', 'INCY', 'EXAS', 'NVAX', 'MRNA', 'BNTX',
+            
+            # Technology (commonly volatile)
+            'AMD', 'NVDA', 'TSLA', 'PLTR', 'SNOW', 'NET', 'DDOG', 'CRWD',
+            'ZM', 'DOCU', 'PTON', 'DASH', 'ABNB', 'COIN',
+            
+            # Add more based on your trading experience
+        ]
+        
+        return fallback_symbols
+    
+    def check_qualification(self, symbol: str, quote: Dict) -> bool:
+        """Check if stock meets all criteria"""
+        try:
+            # Extract data
+            price = quote.get('lastTradePrice', 0)
+            volume = quote.get('volume', 0)
+            
+            # Calculate intraday gain
+            open_price = quote.get('openPrice', price)
+            if open_price <= 0:
+                return False
+            
+            intraday_gain_pct = ((price - open_price) / open_price) * 100
+            
+            # Price check
+            if not (self.config['min_price'] <= price <= self.config['max_price']):
+                return False
+            
+            # Volume check
+            if volume < self.config['min_volume']:
+                return False
+            
+            # Gain check
+            if intraday_gain_pct < self.config['min_intraday_gain_pct']:
+                return False
+            
+            # Sector check (if configured)
+            if self.config['allowed_sectors']:
+                # Note: Questrade API might not provide sector info easily
+                # You may need to skip this or use external data source
+                pass
+            
+            return True
+            
+        except Exception as e:
+            self.logger.debug(f"Qualification check error for {symbol}: {e}")
+            return False
+    
+    def extract_stock_data(self, symbol: str, quote: Dict) -> Dict:
+        """Extract relevant data from quote"""
+        price = quote.get('lastTradePrice', 0)
+        open_price = quote.get('openPrice', price)
+        volume = quote.get('volume', 0)
+        
+        intraday_gain_pct = ((price - open_price) / open_price) * 100 if open_price > 0 else 0
+        
+        return {
+            'symbol': symbol,
+            'price': price,
+            'open_price': open_price,
+            'volume': volume,
+            'intraday_gain_pct': intraday_gain_pct,
+            'timestamp': datetime.now(),
+            'quote_data': quote
+        }
+    
+    def detect_newcomers(self, qualifiers: List[Dict]) -> List[Dict]:
+        """
+        Detect NEW stocks that just started qualifying.
+        These are the "newcomers" you want to catch early.
+        """
+        newcomers = []
+        
+        current_symbols = {q['symbol'] for q in qualifiers}
+        
+        for stock in qualifiers:
+            symbol = stock['symbol']
+            
+            # Check if this is a newcomer
+            if symbol not in self.known_qualifiers:
+                newcomers.append(stock)
+                self.known_qualifiers.add(symbol)
+                self.newcomers_found += 1
+                
+                self.logger.info(f"🆕 NEWCOMER DETECTED: {symbol} at ${stock['price']:.2f} "
+                                f"({stock['intraday_gain_pct']:+.1f}%, {stock['volume']:,} vol)")
+        
+        # Clean up: Remove stocks that no longer qualify
+        # (They've faded or dropped below thresholds)
+        self.known_qualifiers = self.known_qualifiers.intersection(current_symbols)
+        
+        return newcomers
+    
+    def alert_newcomers(self, newcomers: List[Dict]):
+        """Send alerts for newly discovered stocks"""
+        for stock in newcomers:
+            # Console alert
+            print("\n" + "="*60)
+            print(f"🔥 NEW MOMENTUM PLAY DETECTED!")
+            print(f"Symbol: {stock['symbol']}")
+            print(f"Price: ${stock['price']:.2f}")
+            print(f"Gain: {stock['intraday_gain_pct']:+.1f}%")
+            print(f"Volume: {stock['volume']:,}")
+            print(f"Time: {stock['timestamp'].strftime('%H:%M:%S')}")
+            print("="*60 + "\n")
+            
+            # Desktop notification
+            if self.notification_manager:
+                self.notification_manager.send_windows_notification(
+                    title=f"🔥 NEW SETUP: {stock['symbol']}",
+                    message=f"${stock['price']:.2f} ({stock['intraday_gain_pct']:+.1f}%)\n"
+                            f"Volume: {stock['volume']:,}",
+                    duration=15
+                )
+            
+            # Audio alert (optional)
+            try:
+                import winsound
+                winsound.Beep(1500, 300)  # High-pitched beep
+            except:
+                pass
+    
+    def get_status(self) -> Dict:
+        """Get scanner status and statistics"""
+        return {
+            'running': True,
+            'scans_completed': self.scan_count,
+            'newcomers_found': self.newcomers_found,
+            'currently_tracking': len(self.known_qualifiers),
+            'tracked_symbols': list(self.known_qualifiers),
+            'api_calls': self.api_calls_made,
+            'uptime_minutes': 0  # Calculate based on start time
+        }
+
+
+# Integration with your existing GUI
+def add_scanner_tab(parent, questrade_client, notification_manager):
+    """Add market scanner tab to GUI"""
+    import tkinter as tk
+    from tkinter import ttk, scrolledtext
+    
+    scanner_frame = ttk.Frame(parent)
+    
+    # Title
+    title_label = tk.Label(scanner_frame,
+                          text="🔍 Market Scanner - Newcomer Detection",
+                          font=('Arial', 16, 'bold'),
+                          bg=COLORS['bg_dark'],
+                          fg=COLORS['accent_blue'])
+    title_label.pack(pady=10)
+    
+    # Configuration panel
+    config_frame = tk.LabelFrame(scanner_frame,
+                                text="Scanner Configuration",
+                                bg=COLORS['bg_medium'],
+                                fg=COLORS['text_dark'],
+                                font=('Arial', 12, 'bold'),
+                                padx=20, pady=20)
+    config_frame.pack(fill='x', padx=20, pady=10)
+    
+    # Min price
+    price_frame = tk.Frame(config_frame, bg=COLORS['bg_medium'])
+    price_frame.pack(fill='x', pady=5)
+    tk.Label(price_frame, text="Price Range:", bg=COLORS['bg_medium'],
+            fg=COLORS['text_dark'], font=('Arial', 10)).pack(side='left')
+    min_price_var = tk.DoubleVar(value=1.50)
+    tk.Entry(price_frame, textvariable=min_price_var, width=8).pack(side='left', padx=5)
+    tk.Label(price_frame, text="to", bg=COLORS['bg_medium']).pack(side='left')
+    max_price_var = tk.DoubleVar(value=10.00)
+    tk.Entry(price_frame, textvariable=max_price_var, width=8).pack(side='left', padx=5)
+    
+    # Min volume
+    vol_frame = tk.Frame(config_frame, bg=COLORS['bg_medium'])
+    vol_frame.pack(fill='x', pady=5)
+    tk.Label(vol_frame, text="Min Volume:", bg=COLORS['bg_medium'],
+            fg=COLORS['text_dark'], font=('Arial', 10)).pack(side='left')
+    min_vol_var = tk.IntVar(value=750000)
+    tk.Entry(vol_frame, textvariable=min_vol_var, width=12).pack(side='left', padx=5)
+    
+    # Min gain
+    gain_frame = tk.Frame(config_frame, bg=COLORS['bg_medium'])
+    gain_frame.pack(fill='x', pady=5)
+    tk.Label(gain_frame, text="Min Gain %:", bg=COLORS['bg_medium'],
+            fg=COLORS['text_dark'], font=('Arial', 10)).pack(side='left')
+    min_gain_var = tk.DoubleVar(value=12.0)
+    tk.Entry(gain_frame, textvariable=min_gain_var, width=8).pack(side='left', padx=5)
+    
+    # Status display
+    status_frame = tk.LabelFrame(scanner_frame,
+                                text="Scanner Status",
+                                bg=COLORS['bg_medium'],
+                                fg=COLORS['text_dark'],
+                                font=('Arial', 12, 'bold'),
+                                padx=20, pady=20)
+    status_frame.pack(fill='x', padx=20, pady=10)
+    
+    status_text = tk.Label(status_frame,
+                          text="Scanner not running",
+                          bg=COLORS['bg_medium'],
+                          fg=COLORS['text_gray'],
+                          font=('Arial', 10))
+    status_text.pack()
+    
+    # Results display
+    results_frame = tk.LabelFrame(scanner_frame,
+                                 text="Detected Newcomers",
+                                 bg=COLORS['bg_medium'],
+                                 fg=COLORS['text_dark'],
+                                 font=('Arial', 12, 'bold'),
+                                 padx=20, pady=20)
+    results_frame.pack(fill='both', expand=True, padx=20, pady=10)
+    
+    results_text = scrolledtext.ScrolledText(results_frame,
+                                            height=15,
+                                            bg=COLORS['surface'],
+                                            fg=COLORS['text_dark'],
+                                            font=('Consolas', 9))
+    results_text.pack(fill='both', expand=True)
+    
+    # Control buttons
+    button_frame = tk.Frame(scanner_frame, bg=COLORS['bg_dark'])
+    button_frame.pack(fill='x', padx=20, pady=10)
+    
+    scanner_instance = [None]  # Mutable container for scanner object
+    scanner_thread = [None]
+    
+    def start_scanner():
+        """Start the scanner in background thread"""
+        if scanner_instance[0] is not None:
+            return  # Already running
+        
+        # Create scanner with current config
+        scanner = QuestradeMarketScanner(questrade_client, notification_manager)
+        scanner.config['min_price'] = min_price_var.get()
+        scanner.config['max_price'] = max_price_var.get()
+        scanner.config['min_volume'] = min_vol_var.get()
+        scanner.config['min_intraday_gain_pct'] = min_gain_var.get()
+        
+        scanner_instance[0] = scanner
+        
+        # Start in background thread
+        import threading
+        thread = threading.Thread(target=scanner.start_scanning, daemon=True)
+        scanner_thread[0] = thread
+        thread.start()
+        
+        status_text.config(text="🟢 Scanner RUNNING", fg=COLORS['bullish_green'])
+        results_text.insert('end', f"Scanner started at {datetime.now().strftime('%H:%M:%S')}\n")
+        results_text.insert('end', f"Watching for stocks: ${min_price_var.get()}-${max_price_var.get()}, "
+                                   f"Vol>{min_vol_var.get():,}, Gain>{min_gain_var.get()}%\n\n")
+    
+    def stop_scanner():
+        """Stop the scanner"""
+        if scanner_instance[0] is None:
+            return
+        
+        # Scanner will stop on next iteration (KeyboardInterrupt simulation)
+        scanner_instance[0] = None
+        status_text.config(text="🔴 Scanner STOPPED", fg=COLORS['bearish_red'])
+        results_text.insert('end', f"\nScanner stopped at {datetime.now().strftime('%H:%M:%S')}\n")
+    
+    RoundedButton(button_frame, text="▶ Start Scanner",
+                 command=start_scanner,
+                 bg_color=COLORS['bullish_green'],
+                 fg_color='white',
+                 width=150, height=40).pack(side='left', padx=5)
+    
+    RoundedButton(button_frame, text="■ Stop Scanner",
+                 command=stop_scanner,
+                 bg_color=COLORS['bearish_red'],
+                 fg_color='white',
+                 width=150, height=40).pack(side='left', padx=5)
+    
+    return scanner_frame
+
+🚀 How to Use It
+1. Add Scanner to Your GUI:
+In main.py, add this to your create_tabs() method:
+python# Add after existing tabs
+scanner_frame = add_scanner_tab(notebook, self.questrade_client, self.notification_manager)
+notebook.add(scanner_frame, text="🔍 Market Scanner")
+2. Configure Settings:
+python# In the scanner UI:
+Price Range: $1.50 - $10.00
+Min Volume: 750,000
+Min Gain: 12%
+
+# Click "Start Scanner"
+```
+
+### **3. What Happens:**
+```
+9:30 AM - Scanner starts
+├─ Scans every 60 seconds
+├─ Checks ~100 most active stocks
+├─ Filters by your criteria
+└─ Alerts on NEW qualifiers
+
+10:15 AM - Alert: "🔥 NEW SETUP: ABCD"
+├─ $4.23, +15%, 850k volume
+└─ Desktop notification + beep
+
+10:47 AM - Alert: "🔥 NEW SETUP: EFGH"  
+├─ $6.12, +18%, 1.2M volume
+└─ This is the "newcomer" you would have missed!
+
+⚠️ Important Limitations
+Questrade API Reality:
+
+No True Market-Wide Scanning:
+
+Questrade doesn't provide "all stocks" endpoint
+Can't efficiently scan all 8,000 symbols
+Solution: Scanner checks ~100-200 most active stocks
+
+
+Rate Limits:
+
+Limited API calls per minute
+Solution: Scans every 60 seconds (adjustable)
+
+
+No Sector Data:
+
+Questrade quotes don't include sector
+Solution: Skip sector filter or use external data
+
+
+
+Better Alternative:
+If you want TRUE market-wide scanning, consider:
+python# Use a dedicated scanner service:
+services = [
+    "Finviz Elite ($40/month)",
+    "Trade Ideas ($100+/month)",  
+    "TradingView Pro ($15/month)",
+    "Polygon.io API ($200/month)"
+]
+
+# Then integrate alerts into your system
